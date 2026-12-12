@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Environment
+.env
+.env.*
+
+# Node
+node_modules/
+dist/
+
+# IDE
+.vscode/
+.idea/
+
+# Mac
+.DS_Store
+
+# Testing
+.pytest_cache/
+.coverage
+
+# Database / storage
+qdrant_storage/
+# CodeMind AI local data
+storage/repositories/
+backend/storage/repositories/
+qdrant_storage/
+
+# Credentials and certificates
+*.pem
+*.key
+
+# Logs
+*.log
+
+# Allow safe environment template
+!.env.example
