@@ -139,7 +139,6 @@ async def ingest_repository(
 
     repository.ingestion_status = "processing"
     repository.ingestion_error = None
-
     await db.commit()
 
     try:
@@ -177,7 +176,7 @@ async def ingest_repository(
 
         repository.ingestion_status = "failed"
         repository.ingestion_error = (
-        "Repository ingestion failed. Check server logs for details."
+            "Repository ingestion failed. Check server logs for details."
         )
 
         await db.commit()
