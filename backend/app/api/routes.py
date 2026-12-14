@@ -6,6 +6,11 @@ from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timezone
 from starlette.concurrency import run_in_threadpool
 from app.services.ingestion_service import ingest_codebase
+from app.services.call_graph import (
+    find_direct_callers,
+    find_all_callers,
+    trace_execution_flow
+)
 
 from app.schemas.repository import (
     RepositoryCreate,
@@ -33,10 +38,6 @@ from app.services.dependency_graph import (
     find_all_dependents
 )
 
-from app.services.call_graph import (
-    find_direct_callers,
-    find_all_callers
-)
 
 from app.api.dependencies import DatabaseSession
 
@@ -175,7 +176,9 @@ async def ingest_repository(
         repository = await get_existing_repository(repo_id, db)
 
         repository.ingestion_status = "failed"
-        repository.ingestion_error = str(error)[:5000]
+        repository.ingestion_error = (
+        "Repository ingestion failed. Check server logs for details."
+        )
 
         await db.commit()
 
@@ -360,4 +363,53 @@ async def get_function_impact(
         raise HTTPException(
             status_code=500,
             detail="Failed to analyze function impact"
+        )
+
+
+
+@router.get("/{repo_id}/trace/function")
+async def trace_repository_function(
+    repo_id: int,
+    db: DatabaseSession,
+    function_id: str = Query(..., min_length=1),
+    max_depth: int = Query(5, ge=1, le=10),
+    max_nodes: int = Query(100, ge=1, le=500)
+):
+    await get_existing_repository(repo_id, db)
+    repository_path = get_analysis_path(repo_id)
+
+    try:
+        analysis = await run_in_threadpool(
+            analyze_codebase,
+            repository_path
+        )
+
+        available_functions = {
+            node["id"]
+            for node in analysis["call_graph"]["nodes"]
+            if node.get("type") == "function"
+        }
+
+        if function_id not in available_functions:
+            raise HTTPException(
+                status_code=404,
+                detail="Function not found in the analyzed codebase"
+            )
+
+        return await run_in_threadpool(
+            trace_execution_flow,
+            analysis["call_graph"],
+            function_id,
+            max_depth,
+            max_nodes
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("EXECUTION TRACE ERROR:", repr(e))
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to trace function execution"
         )

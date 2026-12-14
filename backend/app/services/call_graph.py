@@ -9,15 +9,11 @@ def resolve_internal_calls(
 ):
     resolved_calls = []
 
-    # Index definitions by function name and qualified name.
     name_index = {}
     qualified_index = {}
 
     for definition in definitions:
-        name_index.setdefault(
-            definition["name"], []
-        ).append(definition)
-
+        name_index.setdefault(definition["name"], []).append(definition)
         qualified_index.setdefault(
             definition["qualified_name"], []
         ).append(definition)
@@ -28,7 +24,6 @@ def resolve_internal_calls(
 
         target = None
 
-        # Preserve cross-file resolution if already available.
         if (
             call.get("resolution") == "internal"
             and call.get("target_file")
@@ -36,20 +31,15 @@ def resolve_internal_calls(
             resolved_calls.append(call)
             continue
 
-        # First check exact qualified-name matches.
         matches = qualified_index.get(callee, [])
 
-        # Then check simple function names.
         if not matches and call["call_type"] == "direct":
             matches = name_index.get(callee, [])
 
-        # For attribute calls such as self.save() or obj.save(),
-        # resolve only when the function name is unambiguous.
         elif not matches and call["call_type"] == "method_or_attribute":
             method_name = callee.split(".")[-1]
             matches = name_index.get(method_name, [])
 
-        # Prefer a unique definition in the caller's module.
         if caller_module and matches:
             local_matches = [
                 item for item in matches
@@ -59,24 +49,17 @@ def resolve_internal_calls(
             if len(local_matches) == 1:
                 target = local_matches[0]
 
-        # Resolve globally only when there is exactly one match.
         if target is None and len(matches) == 1:
             target = matches[0]
 
         resolved_calls.append({
             **call,
-            "resolution": (
-                "internal" if target else "unresolved"
-            ),
-            "target_file": (
-                target.get("file_path") if target else None
-            ),
+            "resolution": "internal" if target else "unresolved",
+            "target_file": target.get("file_path") if target else None,
             "target_function": (
                 target.get("qualified_name") if target else None
             ),
-            "target_module": (
-                target.get("module") if target else None
-            )
+            "target_module": target.get("module") if target else None
         })
 
     return resolved_calls
@@ -94,20 +77,14 @@ def build_call_graph(calls: list[dict]):
     def create_function_id(file_path, function_name):
         if file_path:
             return f"{file_path}::{function_name}"
-
         return function_name
 
     for call in calls:
-
         caller = call["caller"]
         caller_file = call.get("file_path")
 
-        caller_id = create_function_id(
-            caller_file,
-            caller
-        )
+        caller_id = create_function_id(caller_file, caller)
 
-        # Register caller node.
         nodes[caller_id] = {
             "id": caller_id,
             "name": caller,
@@ -122,15 +99,11 @@ def build_call_graph(calls: list[dict]):
         )
 
         if is_internal:
-
             callee = call["target_function"]
             callee_file = call.get("target_file")
             callee_module = call.get("target_module")
 
-            callee_id = create_function_id(
-                callee_file,
-                callee
-            )
+            callee_id = create_function_id(callee_file, callee)
 
             nodes[callee_id] = {
                 "id": callee_id,
@@ -158,9 +131,7 @@ def build_call_graph(calls: list[dict]):
             "target": callee_id,
             "line": call["line"],
             "call_type": call["call_type"],
-            "resolution": call.get(
-                "resolution", "unresolved"
-            )
+            "resolution": call.get("resolution", "unresolved")
         })
 
     return {
@@ -169,17 +140,12 @@ def build_call_graph(calls: list[dict]):
     }
 
 
-
 # ----------------------------------
 # 3. Find Direct Callers
 # ----------------------------------
 
 def find_direct_callers(graph: dict, target_function_id: str):
-    nodes = {
-        node["id"]: node
-        for node in graph["nodes"]
-    }
-
+    nodes = {node["id"]: node for node in graph["nodes"]}
     callers = []
 
     for edge in graph["edges"]:
@@ -202,10 +168,7 @@ def find_direct_callers(graph: dict, target_function_id: str):
 # ----------------------------------
 
 def find_all_callers(graph: dict, target_function_id: str):
-    nodes = {
-        node["id"]: node
-        for node in graph["nodes"]
-    }
+    nodes = {node["id"]: node for node in graph["nodes"]}
 
     visited = {target_function_id}
     result = []
@@ -224,7 +187,6 @@ def find_all_callers(graph: dict, target_function_id: str):
                 continue
 
             visited.add(caller_id)
-
             caller = nodes.get(caller_id)
 
             if not caller:
@@ -242,3 +204,112 @@ def find_all_callers(graph: dict, target_function_id: str):
 
     return result
 
+
+# ----------------------------------
+# 5. Forward Execution Flow Tracing
+# ----------------------------------
+
+def trace_execution_flow(
+    graph: dict,
+    start_function_id: str,
+    max_depth: int = 5,
+    max_nodes: int = 100
+):
+    """Build a bounded, cycle-safe call tree."""
+
+    nodes = {
+        node["id"]: node
+        for node in graph["nodes"]
+    }
+
+    if start_function_id not in nodes:
+        raise ValueError("Function not found in call graph")
+
+    adjacency = {}
+
+    for edge in graph["edges"]:
+        adjacency.setdefault(edge["source"], []).append(edge)
+
+    for edges in adjacency.values():
+        edges.sort(key=lambda edge: edge.get("line", 0))
+
+    total_nodes = 0
+    truncated = False
+
+    def trace_node(function_id, depth, path, call_line=None):
+        nonlocal total_nodes, truncated
+
+        current = nodes[function_id]
+        total_nodes += 1
+
+        result = {
+            "function_id": function_id,
+            "function": current["name"],
+            "file_path": current.get("file_path"),
+            "module": current.get("module"),
+            "call_line": call_line,
+            "resolution": "internal",
+            "cycle": False,
+            "truncated": False,
+            "children": []
+        }
+
+        outgoing = adjacency.get(function_id, [])
+
+        if not outgoing:
+            return result
+
+        if depth >= max_depth:
+            result["truncated"] = True
+            truncated = True
+            return result
+
+        for edge in outgoing:
+            target_id = edge["target"]
+            target = nodes.get(target_id)
+
+            if not target:
+                continue
+
+            if total_nodes >= max_nodes:
+                result["truncated"] = True
+                truncated = True
+                break
+
+            resolution = edge.get("resolution", "unresolved")
+
+            if target_id in path:
+                child = {
+                    "function_id": target_id,
+                    "function": target["name"],
+                    "file_path": target.get("file_path"),
+                    "module": target.get("module"),
+                    "call_line": edge.get("line"),
+                    "resolution": resolution,
+                    "cycle": True,
+                    "truncated": False,
+                    "children": []
+                }
+            else:
+                child = trace_node(
+                    target_id,
+                    depth + 1,
+                    path | {target_id},
+                    edge.get("line")
+                )
+                child["resolution"] = resolution
+
+            result["children"].append(child)
+
+        return result
+
+    root = trace_node(start_function_id, 0, {start_function_id})
+
+    return {
+        "start_function": start_function_id,
+        "max_depth": max_depth,
+        "max_nodes": max_nodes,
+        "total_nodes": total_nodes,
+        "truncated": truncated,
+        "execution_tree": root
+    }

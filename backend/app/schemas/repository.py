@@ -35,9 +35,11 @@ class RepositoryResponse(BaseModel):
 
 class AnalysisSummary(BaseModel):
     total_functions: int
+    total_classes: int
     total_calls: int
     resolved_calls: int
     unresolved_calls: int
+    resolution_rate: float
     total_files: int
     total_dependencies: int
     unresolved_imports: int
@@ -51,14 +53,21 @@ class DependencyNode(BaseModel):
     type: str
 
 
+
+class ImportedName(BaseModel):
+    name: str
+    alias: str | None = None
+
+
 class DependencyEdge(BaseModel):
     source: str
     target: str
     source_module: str
     target_module: str
     import_type: str
-    imported_names: list[str]
+    imported_names: list[ImportedName]
     line: int
+
 
 
 class DependencyGraph(BaseModel):
@@ -77,6 +86,7 @@ class CodebaseAnalysisResponse(BaseModel):
     dependency_graph: DependencyGraph
     call_graph: CallGraph
     analysis: dict[str, Any]
+    diagnostics: dict[str, Any]
 
 
 class FileDependent(BaseModel):

@@ -4,7 +4,7 @@ from pathlib import Path
 from app.services.dependency_analyzer import (
     analyze_dependencies,
     analyze_function_calls,
-    analyze_function_definitions
+    analyze_function_definitions,
 )
 
 
@@ -15,17 +15,21 @@ IGNORED_DIRECTORIES = {
     "node_modules",
     ".git",
     "site-packages",
+    "test_fixtures",
     "dist",
     "build",
     "tests",
-    "test"
+    "test",
+    "alembic",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".tox",
 }
 
 
 # ----------------------------------
 # 1. Module Name Resolver
 # ----------------------------------
-
 
 def get_module_name(file_path: str):
     path = Path(file_path).with_suffix("")
@@ -42,11 +46,10 @@ def get_module_name(file_path: str):
     return ".".join(parts)
 
 
-
 def resolve_import_module(
     current_module: str,
     dependency: dict,
-    is_package: bool = False
+    is_package: bool = False,
 ):
     module = dependency.get("module")
     level = dependency.get("level", 0)
@@ -87,7 +90,7 @@ def analyze_repository(repository_path: str):
     all_definitions = []
     all_calls = []
     all_imports = []
-    all_modules = []
+    all_modules = set()
 
     python_files = sorted(
         file_path
@@ -96,6 +99,9 @@ def analyze_repository(repository_path: str):
             part in IGNORED_DIRECTORIES
             for part in file_path.relative_to(root).parts
         )
+        and not file_path.name.startswith("test_")
+        and not file_path.stem.endswith("_test")
+        and file_path.name != "conftest.py"
     )
 
     for file_path in python_files:
@@ -107,8 +113,7 @@ def analyze_repository(repository_path: str):
             imports = analyze_dependencies(str(file_path))
 
             module_name = get_module_name(relative_path)
-
-            all_modules.append(module_name)
+            all_modules.add(module_name)
 
             for definition in definitions:
                 definition["file_path"] = relative_path
@@ -133,7 +138,7 @@ def analyze_repository(repository_path: str):
         "definitions": all_definitions,
         "calls": all_calls,
         "imports": all_imports,
-        "modules": all_modules
+        "modules": sorted(all_modules),
     }
 
 
@@ -150,65 +155,53 @@ def resolve_repository_calls(analysis: dict):
     definition_index = {}
     qualified_index = {}
 
-    # Index function definitions.
     for definition in definitions:
-        key = (
-            definition["module"],
-            definition["name"]
-        )
-
+        key = (definition["module"], definition["name"])
         definition_index.setdefault(key, []).append(definition)
 
         qualified_key = (
             definition["module"],
-            definition["qualified_name"]
+            definition["qualified_name"],
         )
-
-        qualified_index.setdefault(
-            qualified_key, []
-        ).append(definition)
+        qualified_index.setdefault(qualified_key, []).append(definition)
 
     known_modules = set(analysis.get("modules", []))
-
     import_maps = {}
 
     # ----------------------------------
-    # Build import maps for every file.
+    # Build import maps
     # ----------------------------------
 
     for item in imports:
         current_file = item["file_path"]
         current_module = item["module_name"]
 
-        import_maps.setdefault(current_file, {
-            "symbols": {},
-            "modules": {}
-        })
-
-        is_package = (
-            Path(current_file).name == "__init__.py"
+        import_maps.setdefault(
+            current_file,
+            {
+                "symbols": {},
+                "modules": {},
+                "classes": {},
+            },
         )
+
+        is_package = Path(current_file).name == "__init__.py"
 
         base_module = resolve_import_module(
             current_module,
             item,
-            is_package
+            is_package,
         )
 
         if item["type"] == "import":
-
             imported_module = item["module"]
 
             if not imported_module:
                 continue
 
-            alias = item.get("alias")
-
-            # Python's import binding behavior.
             local_name = (
-                alias
-                if alias
-                else imported_module.split(".")[0]
+                item.get("alias")
+                or imported_module.split(".")[0]
             )
 
             import_maps[current_file]["modules"][local_name] = (
@@ -216,16 +209,13 @@ def resolve_repository_calls(analysis: dict):
             )
 
         elif item["type"] == "from_import":
-
             for imported in item["names"]:
                 original_name = imported["name"]
 
                 if original_name == "*":
                     continue
 
-                local_name = (
-                    imported["alias"] or original_name
-                )
+                local_name = imported["alias"] or original_name
 
                 candidate_module = (
                     f"{base_module}.{original_name}"
@@ -233,22 +223,94 @@ def resolve_repository_calls(analysis: dict):
                     else original_name
                 )
 
-                # Check whether the imported name is a module.
                 if candidate_module in known_modules:
                     import_maps[current_file]["modules"][
                         local_name
                     ] = candidate_module
-
                 else:
                     import_maps[current_file]["symbols"][
                         local_name
                     ] = {
                         "module": base_module,
-                        "name": original_name
+                        "name": original_name,
                     }
 
     # ----------------------------------
-    # Resolve individual function calls.
+    # Resolve imported class definitions
+    # ----------------------------------
+
+    for mappings in import_maps.values():
+        for local_name, imported in mappings["symbols"].items():
+            key = (
+                imported["module"],
+                imported["name"],
+            )
+
+            matches = definition_index.get(key, [])
+
+            class_matches = [
+                definition
+                for definition in matches
+                if definition["type"] == "class"
+            ]
+
+            if len(class_matches) == 1:
+                mappings["classes"][local_name] = class_matches[0]
+
+    # ----------------------------------
+    # Helper: find enclosing class
+    # ----------------------------------
+
+    def find_enclosing_class(call):
+        caller = call.get("caller", "")
+        caller_module = call["module"]
+
+        parts = caller.split(".")
+
+        for index in range(len(parts) - 1, 0, -1):
+            possible_class = ".".join(parts[:index])
+
+            matches = [
+                definition
+                for definition in qualified_index.get(
+                    (caller_module, possible_class),
+                    [],
+                )
+                if definition["type"] == "class"
+            ]
+
+            if len(matches) == 1:
+                return matches[0]
+
+        return None
+
+    # ----------------------------------
+    # Helper: resolve class method
+    # ----------------------------------
+
+    def resolve_class_method(class_definition, method_name):
+        if not class_definition:
+            return None
+
+        class_qualified_name = class_definition["qualified_name"]
+
+        matches = [
+            definition
+            for definition in definitions
+            if definition["module"] == class_definition["module"]
+            and definition["type"] in (
+                "function",
+                "async_function",
+            )
+            and definition["qualified_name"].rsplit(".", 1)[0]
+            == class_qualified_name
+            and definition["name"] == method_name
+        ]
+
+        return matches[0] if len(matches) == 1 else None
+
+    # ----------------------------------
+    # Resolve calls
     # ----------------------------------
 
     resolved_calls = []
@@ -260,15 +322,23 @@ def resolve_repository_calls(analysis: dict):
 
         file_imports = import_maps.get(
             caller_file,
-            {"symbols": {}, "modules": {}}
+            {
+                "symbols": {},
+                "modules": {},
+                "classes": {},
+            },
         )
 
         symbol_imports = file_imports["symbols"]
         module_imports = file_imports["modules"]
+        class_imports = file_imports["classes"]
 
         target = None
 
-        # Case 1: Direct function call.
+        # ----------------------------------
+        # Direct calls
+        # ----------------------------------
+
         if call["call_type"] == "direct":
 
             imported_symbol = symbol_imports.get(callee)
@@ -276,7 +346,7 @@ def resolve_repository_calls(analysis: dict):
             if imported_symbol:
                 key = (
                     imported_symbol["module"],
-                    imported_symbol["name"]
+                    imported_symbol["name"],
                 )
 
                 matches = definition_index.get(key, [])
@@ -284,48 +354,69 @@ def resolve_repository_calls(analysis: dict):
                 if len(matches) == 1:
                     target = matches[0]
 
-            # Check functions defined in the same module.
             if target is None:
                 matches = definition_index.get(
                     (caller_module, callee),
-                    []
+                    [],
                 )
 
                 if len(matches) == 1:
                     target = matches[0]
 
-        # Case 2: Module-qualified function call.
+        # ----------------------------------
+        # Method and attribute calls
+        # ----------------------------------
 
-        # Case 2: Class-instance method call.
-        
-        # Case 2: Method, attribute, and module-qualified calls.
         elif call["call_type"] == "method_or_attribute":
 
-            # Class-instance method resolution.
             receiver_class = call.get("receiver_class")
+            method_name = callee.rsplit(".", 1)[-1]
 
-            if receiver_class:
-                method_name = callee.rsplit(".", 1)[-1]
+            # 1. self.method() and cls.method()
 
-                matches = [
+            if callee.startswith(("self.", "cls.")):
+                enclosing_class = find_enclosing_class(call)
+
+                target = resolve_class_method(
+                    enclosing_class,
+                    method_name,
+                )
+
+            # 2. Methods called through instantiated objects
+
+            if target is None and receiver_class:
+
+                class_definition = None
+
+                local_matches = [
                     definition
-                    for definition in definitions
-                    if definition["name"] == method_name
-                    and definition["file_path"] == call["file_path"]
-                    and definition["qualified_name"].startswith(
-                        receiver_class + "."
+                    for definition in definition_index.get(
+                        (caller_module, receiver_class),
+                        [],
                     )
+                    if definition["type"] == "class"
                 ]
 
-                if len(matches) == 1:
-                    target = matches[0]
+                if len(local_matches) == 1:
+                    class_definition = local_matches[0]
 
-            # Module-qualified function resolution.
+                if class_definition is None:
+                    class_definition = class_imports.get(receiver_class)
+
+                if class_definition:
+                    target = resolve_class_method(
+                        class_definition,
+                        method_name,
+                    )
+
+            # 3. Module-qualified calls
+
             if target is None:
+
                 for alias, imported_module in sorted(
                     module_imports.items(),
                     key=lambda item: len(item[0]),
-                    reverse=True
+                    reverse=True,
                 ):
                     prefix = alias + "."
 
@@ -334,38 +425,33 @@ def resolve_repository_calls(analysis: dict):
 
                     function_name = callee[len(prefix):]
 
-                    key = (
-                        imported_module,
-                        function_name
+                    matches = qualified_index.get(
+                        (imported_module, function_name),
+                        [],
                     )
-
-                    matches = qualified_index.get(key, [])
 
                     if not matches:
                         matches = definition_index.get(
                             (imported_module, function_name),
-                            []
+                            [],
                         )
 
                     if len(matches) == 1:
                         target = matches[0]
                         break
 
+        # ----------------------------------
+        # Final resolution metadata
+        # ----------------------------------
 
         resolved_calls.append({
             **call,
-            "resolution": (
-                "internal" if target else "unresolved"
-            ),
-            "target_file": (
-                target["file_path"] if target else None
-            ),
+            "resolution": "internal" if target else "unresolved",
+            "target_file": target["file_path"] if target else None,
             "target_function": (
                 target["qualified_name"] if target else None
             ),
-            "target_module": (
-                target["module"] if target else None
-            )
+            "target_module": target["module"] if target else None,
         })
 
     return resolved_calls

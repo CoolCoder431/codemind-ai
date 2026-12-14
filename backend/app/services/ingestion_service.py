@@ -71,9 +71,17 @@ def ingest_codebase(repository_path: str, repository_id: int):
             })
 
     # A completely unsuccessful parse should not replace a valid index.
-    if failed_files and parsed_files == 0:
+    # Never replace an existing index with incomplete or empty results.
+    if failed_files:
         raise RuntimeError(
-            f"Could not parse any Python files: {failed_files[:5]}"
+            f"Failed to parse {len(failed_files)} Python file(s). "
+            f"Details: {failed_files[:5]}"
+        )
+
+    if not all_chunks:
+        raise ValueError(
+            "No indexable Python code chunks were found. "
+            "The existing index was preserved."
         )
 
     stored_chunks = replace_repository_chunks(
