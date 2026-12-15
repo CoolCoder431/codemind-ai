@@ -90,3 +90,19 @@ def parse_python_file(file_path: str):
         "imports": visitor.imports,
         "symbols": visitor.symbols
     }
+
+
+
+def parse_code_file(file_path: str):
+    """Parse a supported source file into the shared normalized structure."""
+    from app.services.language_registry import detect_language
+    from app.services.tree_sitter_parser import parse_tree_sitter_file
+
+    language = detect_language(file_path)
+    if language is None:
+        raise ValueError(f"Unsupported source language: {file_path}")
+
+    if language == "python":
+        return parse_python_file(file_path)
+
+    return parse_tree_sitter_file(file_path, language)

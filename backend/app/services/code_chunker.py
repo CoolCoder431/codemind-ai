@@ -60,6 +60,7 @@ def chunk_code(parsed_file: dict, max_chars: int = 4000):
     file_path = parsed_file["file_path"]
     imports = parsed_file["imports"]
     symbols = parsed_file["symbols"]
+    language = parsed_file.get("language", "unknown")
 
     chunks = []
 
@@ -83,6 +84,7 @@ def chunk_code(parsed_file: dict, max_chars: int = 4000):
                 "content": part["content"],
                 "metadata": {
                     "file_path": file_path,
+                    "language": language,
                     "symbol_name": symbol["name"],
                     "qualified_name": symbol["qualified_name"],
                     "symbol_type": symbol["type"],
